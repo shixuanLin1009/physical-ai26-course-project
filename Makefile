@@ -15,6 +15,18 @@ CONTAINER_NAME ?= isaaclab
 HOST_UID       ?= $(shell id -u)
 HOST_GID       ?= $(shell id -g)
 OWNED_DIRS     ?= /workspace/physicalai/datasets /workspace/physicalai/outputs
+
+# Evaluation targets (eval/traced/judge/heldout). Official protocol:
+# SEED ∈ {42,43,44} (required), ROUNDS=50, ENVS=5, TASK=toy_blocks_collection.
+# traced extras: export EXTRA_PYTHONPATH/HORIZON/INSTR before `make traced`.
+CKPT         ?=
+TYPE         ?=
+STORE        ?=
+NAME         ?=
+SEED         ?=
+ROUNDS       ?= 50
+ENVS         ?= 5
+TASK         ?= toy_blocks_collection
 restore_ownership = chown -R $(HOST_UID):$(HOST_GID) $(OWNED_DIRS) 2>/dev/null || true
 
 # ---- Shared shell snippets ---------------------------------------------------
@@ -80,6 +92,7 @@ test:
 	PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 uv run --extra dev pytest \
 		tests/test_external_task_resolver.py \
 		tests/test_rollout_wiring.py \
+		tests/test_ckpt_view.py \
 		tests/test_object_position_coverage.py \
 		tests/test_rollout_comparison.py \
 		tests/test_image_augmentation_and_object_property.py \
@@ -235,6 +248,23 @@ launch-isaaclab-glowsai-l40s: build-isaaclab
 # Run while the container is up (e.g. before lerobot-train on the host). No host sudo needed.
 fix-perms:
 	docker exec $(CONTAINER_NAME) sh -c '$(restore_ownership)'
+
+# ---- Evaluation --------------------------------------------------------------
+# make eval SEED=42 CKPT=<model dir> TYPE=act STORE=<stores/name> [ROUNDS=50] [ENVS=5] [TASK=...]
+# make traced SEED=43 CKPT=<model dir> TYPE=act NAME=<trace name> [ROUNDS=50]
+# make judge / make heldout CKPT=<model dir> TYPE=act
+.PHONY: eval traced judge heldout
+eval:
+	SEED=$(SEED) ./evaluate.sh $(CKPT) $(TYPE) $(STORE) $(ROUNDS) $(ENVS) $(TASK)
+
+traced:
+	SEED=$(SEED) bash outputs/diagnostics/eval_traced.sh $(CKPT) $(TYPE) $(NAME) $(ROUNDS)
+
+judge:
+	uv run python scripts/judge_checkpoints.py
+
+heldout:
+	uv run python scripts/heldout_action_error.py $(CKPT) $(TYPE)
 
 # ---- GPU sanity check --------------------------------------------------------
 check-isaaclab-gpu:

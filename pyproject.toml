@@ -37,6 +37,14 @@ members = ["packages/data_verification"]
 
 [tool.uv.sources]
 data-verification = { workspace = true }
+# RTX 50xx (sm_120) needs CUDA 12.8 wheels; the default PyPI torch 2.7.0 is cu126.
+torch = { index = "pytorch-cu128" }
+torchvision = { index = "pytorch-cu128" }
+
+[[tool.uv.index]]
+name = "pytorch-cu128"
+url = "https://download.pytorch.org/whl/cu128"
+explicit = true
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

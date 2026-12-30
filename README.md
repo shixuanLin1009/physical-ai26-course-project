@@ -55,6 +55,35 @@ in [Getting Started §3](docs/getting_started.md#3-step-0-set-up-the-machine).
 | [Rollout](docs/rollout.md) | Rollout flags, eval files, policy input and output contract |
 | [Adding a New Task](docs/adding_new_task.md) | Writing and registering a self-defined task |
 
+## Our Toy Blocks results
+
+Three policies on the course evaluation file (`eval/toy_blocks_collection_eval.py`), 50 episodes per seed, 60 s per episode:
+
+| Policy | Seed 42 | Seeds 42, 43 and 44 |
+|---|---|---|
+| GR00T N1.5, no fine-tuning | 0/50 | not run |
+| GR00T N1.5, one epoch on v1 ([checkpoint](https://huggingface.co/smallegg/gr00t-1epoch-DiT-unfreeze)) | 35/50 | not run |
+| ACT, 100 selected v1 episodes ([checkpoint](https://huggingface.co/Shixuan0022/act-toyblocks-v1-frame0-280000)) | 49/50 | 148/150 |
+
+Training data: [`lee3636/toyblocks-v1`](https://huggingface.co/datasets/lee3636/toyblocks-v1). Datasets, checkpoints and rollout outputs are not in this repository.
+
+- `scripts/select_act_episodes.py` picks the 100 ACT training episodes.
+- `scripts/lerobot-train` is the LeRobot trainer with a wall-clock limit; `scripts/watch_*.py` check each saved checkpoint.
+- `outputs/diagnostics/` holds the failure-analysis scripts, and `report/figures.py` draws the report figures.
+
+## Evaluation workflow (local additions)
+
+Evaluation entry points: `evaluate.sh` / `outputs/diagnostics/eval_traced.sh`, or the Makefile
+targets `make eval`, `make traced`, `make judge`, `make heldout` (see the Makefile header for flags).
+
+- `SEED` (required): the official protocol is seeds 42/43/44 × 50 rounds × 5 envs, task
+  `toy_blocks_collection`. Other seeds are allowed but the run is marked non-official and
+  skipped by `judge_checkpoints.py`.
+- Optional env vars: `EPISODE_S` (evaluate.sh); `EXTRA_PYTHONPATH`, `HORIZON`, `INSTR`
+  (eval_traced.sh).
+- Every run appends an entry to `outputs/rollout/index.json` (checkpoint, seed, name, official),
+  which the portal and `judge_checkpoints.py` read for labels.
+
 ## License
 
 MIT — see [LICENSE](LICENSE).

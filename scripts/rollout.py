@@ -9,9 +9,11 @@
 """Run local LeRobot policy inference in the same process as Isaac Sim."""
 
 """Launch Isaac Sim Simulator first."""
+import hashlib as _hashlib
 import json as _json
 import multiprocessing
 from pathlib import Path as _Path
+from pathlib import Path
 
 
 # Fields that newer LeRobot adds at training time but the inference-side
@@ -28,36 +30,58 @@ _LEROBOT_INCOMPAT_CONFIG_FIELDS: tuple[str, ...] = (
 )
 
 
-def _patch_lerobot_config(checkpoint_dir: str) -> None:
-    """Strip known-incompatible fields from <checkpoint>/config.json.
+def _patched_checkpoint_dir(checkpoint_dir: str) -> str:
+    """Return a directory whose config.json is safe for from_pretrained().
 
-    Idempotent — running twice is fine. Errors are swallowed; if config.json
-    is missing or unreadable the original from_pretrained call will still
-    surface a helpful message.
+    If no known-incompatible fields are present, returns checkpoint_dir
+    itself. Otherwise builds a symlink view under outputs/_ckptview/<hash>
+    (symlinks to the original files plus a patched config.json), leaving
+    the original checkpoint untouched. Idempotent — running twice is fine.
+    Errors fall back to the original directory, where from_pretrained will
+    still surface a helpful message.
     """
     cfg_path = _Path(checkpoint_dir) / "config.json"
     if not cfg_path.is_file():
-        return
+        return checkpoint_dir
     try:
         with cfg_path.open("r") as f:
             cfg = _json.load(f)
     except (OSError, ValueError) as exc:
         print(f"[rollout] config.json read skipped: {exc}", flush=True)
-        return
+        return checkpoint_dir
     stripped = [k for k in _LEROBOT_INCOMPAT_CONFIG_FIELDS if k in cfg]
     if not stripped:
-        return
+        return checkpoint_dir
     for k in stripped:
         cfg.pop(k, None)
+    digest = _hashlib.md5(os.path.realpath(checkpoint_dir).encode()).hexdigest()[:12]
+    view = _Path("outputs") / "_ckptview" / digest
     try:
-        with cfg_path.open("w") as f:
-            _json.dump(cfg, f, indent=2)
+        view.mkdir(parents=True, exist_ok=True)
+        for p in view.iterdir():
+            if not p.is_symlink() and p.name != "config.json":
+                print(
+                    f"[rollout] refusing to build config view, unexpected file {p.name} in {view}",
+                    flush=True,
+                )
+                return checkpoint_dir
+            if p.is_symlink() and not p.resolve().exists():
+                p.unlink()
+        for p in _Path(checkpoint_dir).iterdir():
+            link = view / p.name
+            if link.name == "config.json":
+                continue
+            if not link.exists() and not link.is_symlink():
+                link.symlink_to(p.resolve(), target_is_directory=p.is_dir())
+        (view / "config.json").write_text(_json.dumps(cfg, indent=2) + "\n")
         print(
-            f"[rollout] stripped LeRobot-incompatible config fields: {stripped}",
+            f"[rollout] stripped LeRobot-incompatible config fields {stripped} into {view}/config.json",
             flush=True,
         )
+        return str(view)
     except OSError as exc:
-        print(f"[rollout] config.json patch skipped: {exc}", flush=True)
+        print(f"[rollout] config view skipped: {exc}", flush=True)
+        return checkpoint_dir
 
 
 
@@ -157,6 +181,18 @@ parser.add_argument(
         " episodes concurrently; the policy is batched across envs and reset between rounds."
     ),
 )
+parser.add_argument(
+    "--save_videos",
+    action=argparse.BooleanOptionalAction,
+    default=True,
+    help="Save a front-camera mp4 for each counted episode next to the rollout log.",
+)
+parser.add_argument(
+    "--video_every",
+    type=int,
+    default=12,
+    help="Keep one video frame every N environment steps (12 = 5 fps at 60 Hz).",
+)
 
 
 AppLauncher.add_app_launcher_args(parser)
@@ -193,7 +229,59 @@ import leisaac  # noqa: F401
 import simulator.tasks  # noqa: F401
 from simulator.tasks.external import resolve_task
 from simulator import FRANKA_JOINT_NAMES
+from isaaclab.utils.math import quat_apply_inverse
 from simulator.utils.rollout_log import RolloutLogWriter, asset_pose, file_sha256, start_factors
+
+TOY_BLOCKS = ("green_block", "blue_block", "red_block")
+TOY_COLORS = ("green", "blue", "red")
+# Same box-frame ranges as eval/toy_blocks_collection_eval.py.
+TOY_BOX_RANGES = ((-0.1425, 0.1332), (-0.0959, 0.0932), (0.0, 0.11))
+
+
+def toy_blocks_available(env) -> bool:
+    objects = env.scene.rigid_objects
+    return all(name in objects for name in TOY_BLOCKS) and "storage_box" in objects
+
+
+def toy_block_xyz(env) -> torch.Tensor:
+    origins = env.scene.env_origins
+    return torch.stack([(env.scene[name].data.root_pos_w - origins) for name in TOY_BLOCKS], 1)
+
+
+def toy_block_placed(env, env_id: int) -> list[bool]:
+    box = env.scene["storage_box"]
+    placed = []
+    for name in TOY_BLOCKS:
+        offset = quat_apply_inverse(
+            box.data.root_quat_w[env_id : env_id + 1],
+            env.scene[name].data.root_pos_w[env_id : env_id + 1] - box.data.root_pos_w[env_id : env_id + 1],
+        )[0]
+        placed.append(all(low < float(offset[axis]) < high for axis, (low, high) in enumerate(TOY_BOX_RANGES)))
+    return placed
+
+
+def toy_stage_record(lifted: list[bool], placed: list[bool]) -> dict:
+    stages = {
+        color: {"grasped": bool(lifted[i]), "placed": bool(placed[i])}
+        for i, color in enumerate(TOY_COLORS)
+    }
+    stages["any_grasped"] = any(stages[color]["grasped"] for color in TOY_COLORS)
+    stages["all_placed"] = all(stages[color]["placed"] for color in TOY_COLORS)
+    return stages
+
+
+def front_frames(obs_dict) -> np.ndarray | None:
+    image = obs_dict.get("policy", {}).get("front")
+    if image is None:
+        return None
+    return image.detach().cpu().numpy().astype(np.uint8)
+
+
+def open_episode_video(path: Path, fps: int):
+    import imageio.v2 as imageio
+
+    path.parent.mkdir(parents=True, exist_ok=True)
+    return imageio.get_writer(path, fps=fps, codec="libx264", quality=7, macro_block_size=2)
 
 
 def setup_dual_viewports():
@@ -336,11 +424,11 @@ class LeRobotSyncPolicy:
             flush=True,
         )
         # Strip training-only fields that newer LeRobot adds but the
-        # inference-side LeRobot doesn't accept. Safe because these flags
-        # never affect inference. See _patch_lerobot_config above.
-        _patch_lerobot_config(pretrained_name_or_path)
+        # inference-side LeRobot doesn't accept, via a symlink view so the
+        # original checkpoint is never modified.
+        policy_path = _patched_checkpoint_dir(pretrained_name_or_path)
         policy_class = get_policy_class(policy_type)
-        self.policy = policy_class.from_pretrained(pretrained_name_or_path, local_files_only=True)
+        self.policy = policy_class.from_pretrained(policy_path, local_files_only=True)
         self.policy.to(device)
         self.policy.eval()
         if actions_per_chunk is not None:
@@ -585,9 +673,29 @@ def open_rollout_log(env_cfg, task_id: str, env) -> RolloutLogWriter:
         "fixed_objects": {name: asset_pose(env.scene, name) for name in getattr(env_cfg, "fixed_object_names", [])},
     }
     writer = RolloutLogWriter(path, header)
+    _record_rollout_index(path, header)
     print(f"[rollout] per-episode log: {writer.path}", flush=True)
 
     return writer
+
+
+def _record_rollout_index(path: str, header: dict) -> None:
+    """Append this run's header to outputs/rollout/index.json, keyed by log name.
+
+    Wrapper scripts (evaluate.sh, eval_traced.sh) later annotate the entry with
+    `name` and `official`; judge_checkpoints.py and the portal read it.
+    """
+    index_path = _Path(os.path.dirname(path)) / "index.json"
+    index = {}
+    try:
+        index = _json.loads(index_path.read_text())
+    except (OSError, ValueError):
+        pass
+    index[_Path(path).name] = header
+    try:
+        index_path.write_text(_json.dumps(index, indent=2) + "\n")
+    except OSError as exc:
+        print(f"[rollout] index.json update skipped: {exc}", flush=True)
 
 
 def reset_rollout_round(env, episode_start: int):
@@ -692,6 +800,10 @@ def main():
     # FIRST outcome (success vs. time out) via `done_mask`.
     num_envs = env.num_envs
     success_count, episodes_done = 0, 0
+    track_stages = toy_blocks_available(env)
+    stage_totals = {color: {"grasped": 0, "placed": 0} for color in TOY_COLORS}
+    video_dir = Path(rollout_log.path).with_suffix("")
+    video_fps = max(1, int(round(args_cli.step_hz / max(args_cli.video_every, 1))))
     # The first round starts from the reset above, which already produced obs_dict.
     needs_reset = False
     while simulation_app.is_running():
@@ -731,12 +843,39 @@ def main():
         # first ``batch`` envs are counted.  Mark the remainder inactive so a
         # slow/failed extra env cannot keep the round alive or affect results.
         done_mask[batch:] = True
+        rest_z = last_xyz = lifted = None
+        last_placed = [None] * batch
+        writers = [None] * batch
+        video_paths = [None] * batch
+        step_in_round = 0
+        if track_stages:
+            with torch.inference_mode():
+                last_xyz = toy_block_xyz(env).clone()
+                rest_z = last_xyz[:, :, 2].clone()
+                lifted = torch.zeros(num_envs, 3, dtype=torch.bool, device=env.device)
+        if args_cli.save_videos:
+            frames = front_frames(obs_dict)
+            for e in range(batch):
+                video_paths[e] = video_dir / f"ep{episodes_done + e:03d}.mp4"
+                writers[e] = open_episode_video(video_paths[e], video_fps)
+                if frames is not None:
+                    writers[e].append_data(frames[e, ::2, ::2])
 
         while simulation_app.is_running():
             with torch.inference_mode():
                 if controller.reset_state:
                     controller.reset()
                     break
+
+                # Snapshot live poses before env.step: a finished env is auto-reset inside the step.
+                if track_stages:
+                    live_xyz = toy_block_xyz(env)
+                    still_live = ~done_mask
+                    last_xyz[still_live] = live_xyz[still_live]
+                    lifted |= (live_xyz[:, :, 2] > rest_z + 0.05) & still_live[:, None]
+                    for e in range(batch):
+                        if not bool(done_mask[e]):
+                            last_placed[e] = toy_block_placed(env, e)
 
                 policy_obs_dict = preprocess_obs_dict(
                     obs_dict["policy"], language_instruction
@@ -748,15 +887,37 @@ def main():
                 # A success DoneTerm reports via `terminated`; time out via `truncated`.
                 success_mask |= reset_terminated & newly_done
                 done_mask |= reset_terminated | reset_time_outs
+                step_in_round += 1
+                if args_cli.save_videos and step_in_round % max(args_cli.video_every, 1) == 0:
+                    frames = front_frames(obs_dict)
+                    if frames is not None:
+                        for e in range(batch):
+                            if writers[e] is not None and not bool(done_mask[e]):
+                                writers[e].append_data(frames[e, ::2, ::2])
+                for e in range(batch):
+                    if bool(newly_done[e]) and writers[e] is not None:
+                        writers[e].close()
+                        writers[e] = None
                 if bool(done_mask.all()):
                     break
                 if rate_limiter:
                     rate_limiter.sleep(env)
 
         for e in range(batch):
+            if writers[e] is not None:
+                writers[e].close()
             status = "succeeded" if success_mask[e] else "failed" if done_mask[e] else "aborted"
             instruction = language_instruction[e] if isinstance(language_instruction, list) else language_instruction
-            rollout_log.write_episode(episodes_done + e, status, round_factors[e], instruction)
+            extra = {}
+            if track_stages and last_placed[e] is not None:
+                placed = [True, True, True] if status == "succeeded" else last_placed[e]
+                extra["stages"] = toy_stage_record(lifted[e].tolist(), placed)
+                for color in TOY_COLORS:
+                    stage_totals[color]["grasped"] += int(extra["stages"][color]["grasped"])
+                    stage_totals[color]["placed"] += int(extra["stages"][color]["placed"])
+            if video_paths[e] is not None and video_paths[e].is_file():
+                extra["video"] = _repo_relative(str(video_paths[e]))
+            rollout_log.write_episode(episodes_done + e, status, round_factors[e], instruction, extra or None)
         rollout_log.flush()
 
         round_success = int(success_mask[:batch].sum().item())
@@ -773,6 +934,15 @@ def main():
             f"[Evaluation] Final success rate: {success_count / max_episode_count:.3f} "
             f" [{success_count}/{max_episode_count}]"
         )
+        if track_stages and episodes_done:
+            grasped = " ".join(f"{color} {stage_totals[color]['grasped']}/{episodes_done}" for color in TOY_COLORS)
+            placed = " ".join(f"{color} {stage_totals[color]['placed']}/{episodes_done}" for color in TOY_COLORS)
+            print(f"[Evaluation] stage grasped: {grasped}")
+            print(f"[Evaluation] stage placed: {placed}")
+            if success_count == 0:
+                print("[Evaluation] final success is 0; use stage grasped/placed to judge this checkpoint")
+        if args_cli.save_videos:
+            print(f"[Evaluation] videos: {video_dir}")
 
     rollout_log.close()
     print(
